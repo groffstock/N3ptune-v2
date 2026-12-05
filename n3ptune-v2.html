@@ -20,6 +20,9 @@
     // once, so a later load on a working network comes up online as normal.
     boot = localStorage.getItem('n3_local_boot')==='1';
     if(boot) localStorage.removeItem('n3_local_boot');
+    // Why the launcher fell back, if it did. Consumed once, like the flag.
+    window.__n3BootWhy = localStorage.getItem('n3_boot_why') || '';
+    if(window.__n3BootWhy) localStorage.removeItem('n3_boot_why');
   }catch(e){}
   if(boot) on = true;
   window.__n3LocalBoot = boot;
@@ -1767,6 +1770,21 @@ const cdnLabel = m => {
   if (j >= 0) return 'Mirror ' + (j + 1);
   return m;
 };
+// Is this URL on one of OUR mirrors? `!url.includes('jsdelivr')` was used for this and
+// it is wrong for FOUR of the twelve mirrors: cdn.staticdelivr.com, cdn.jsdmirror.com,
+// jsd.onmicrosoft.cn and cdn.bili33.top have no "jsdelivr" in the hostname. On a network
+// where all of *.jsdelivr.net is blocked, resolveCdn() picks one of those, every game URL
+// is built on it, and every game was then treated as an EXTERNAL link and opened as a raw
+// file in a new tab, because the CDN serves text/plain; nosniff. Compare hostnames.
+function _onOurCdn(u){
+  try {
+    const h = new URL(u, location.href).hostname.toLowerCase();
+    if (CDN_MIRRORS_ALL.some(m => String(m).toLowerCase() === h)) return true;
+    // Any jsDelivr or staticdelivr host, in case one is not in the list.
+    return /(^|\.)jsdelivr\.net$/.test(h) || /(^|\.)staticdelivr\.com$/.test(h)
+        || /(^|\.)jsdelivr\.net\.cn$/.test(h);
+  } catch(e){ return false; }
+}
 const CDN_TEST_PATH = '/gh/freebuisness/assets@main/zones.json';
 const ALL_CDN_HOSTS = /(\/\/)([a-z]+\.jsdelivr\.net)/g;
 
@@ -2759,11 +2777,29 @@ async function loadSeraph() {
   // This yields ~500 games with real display names, covers and genres - more,
   // and richer, than the old hardcoded list. launch() loads/runs each game
   // folder via <base href> to the CDN (mirror-swapped by tryFetch).
-  const BASE = 'https://cdn.jsdelivr.net/gh/a456pur/seraph@main/';
+  // BASE is built from the RESOLVED mirror at call time, never hardcoded. It used to be
+  // a literal 'https://cdn.jsdelivr.net/...', which meant that on a network blocking all
+  // of *.jsdelivr.net this source silently reported ZERO games ("enumerate failed for
+  // seraph_v2") while every other source fell to the extras and loaded normally, and even
+  // a warm cache would have pointed every cover and game URL at the blocked host. Measured
+  // 2026-12-04: 501 games healthy, 0 under a block. Same rule as Noah, UGS and Misc, which
+  // all build their base from _cdnHost and cache only relative pieces.
+  const BASE = 'https://' + _cdnHost + '/gh/a456pur/seraph@main/';
   const games = await cachedList('seraph_v2', async () => {
-    const res = await _origFetch(BASE + 'games/index.html', { signal: AbortSignal.timeout(15000) });
-    if (!res.ok) throw new Error('seraph index ' + res.status);
-    const html = await res.text();
+    // One dead mirror must not zero the source either, so try them in order with the
+    // UNPATCHED fetch (so each mirror's own host is used, not rewritten to _cdnHost).
+    let html = null, last = '';
+    for (const m of [_cdnHost, ...CDN_MIRRORS_ALL.filter(x => x !== _cdnHost)]){
+      try {
+        const r = await _origFetch('https://' + m + '/gh/a456pur/seraph@main/games/index.html',
+                                   { signal: AbortSignal.timeout(12000) });
+        if (!r.ok){ last = 'HTTP ' + r.status; continue; }
+        const t = await r.text();
+        if (t && t.length > 500 && !LOC_CDN_ERR.test(t)){ html = t; break; }
+        last = 'short or error body';
+      } catch(e){ last = (e && e.name) || 'error'; }
+    }
+    if (html === null) throw new Error('seraph index unreachable on every mirror (' + last + ')');
     const out = [], seen = new Set();
     const re = /<a[^>]*href="([^"?#]+?)\/index\.html"[^>]*>\s*<div class="button"[^>]*background-image:\s*url\(\s*['"]?\.\.\/images\/thumbnails\/([^'")]+?)['"]?\s*\)[^>]*?>\s*<h2>([^<]*)<\/h2>/gi;
     let m;
@@ -2775,6 +2811,9 @@ async function loadSeraph() {
       out.push({ k, thumb: 'images/thumbnails/' + m[2], name: (m[3] || '').trim(), genre: gm ? gm[1].trim() : '' });
     }
     if (!out.length) throw new Error('seraph: no games parsed');
+    // Loud if their page format changes, the same guard Noah has.
+    if (out.length < 200) console.warn('[N3ptune] Seraph parsed only ' + out.length
+      + ' games; their games/index.html format may have changed.');
     return out;
   });
   seraphGames = games.map(({ k, thumb, name, genre }) => ({
@@ -4651,9 +4690,13 @@ async function launch(key) {
     return;
   }
 
-  // Non-jsdelivr external URLs: open in new tab
-  if(g.url.startsWith('http')&&!g.url.includes('jsdelivr')){
-    glog('warn', 'external (non-jsDelivr) URL → opening in a new tab');
+  // Genuinely external URLs (not on any mirror of ours) cannot be fetched and patched,
+  // so they open in a new tab. Test the HOSTNAME against the mirror list: the old test
+  // asked whether the string "jsdelivr" appeared in the URL, which is false for four of
+  // our own mirrors, so on a network that blocks *.jsdelivr.net EVERY game ended up here
+  // and opened as raw source. See _onOurCdn().
+  if(g.url.startsWith('http') && !_onOurCdn(g.url)){
+    glog('warn', 'external URL, not on any of our mirrors → opening in a new tab');
     window.open(g.url,'_blank'); closeGame(); return;
   }
 
@@ -6674,6 +6717,13 @@ async function setLocalMode(on){
     _locToast('Local mode is off, but loading the games failed: ' + (e && e.message ? e.message : e));
   }
 }
+
+// The launcher says why it used the stored copy. Only a genuinely offline device gets
+// local mode forced on it; a failed download on a live connection comes up ONLINE and
+// lets the loaders find out for themselves whether the mirrors are reachable.
+if (window.__n3BootWhy) console.log('[N3ptune] started from the copy on this device ('
+  + window.__n3BootWhy + ').' + (window.__n3LocalBoot ? ' Local mode is on.'
+    : ' Local mode is OFF: the mirrors have not been tested yet, so the loaders will try them.'));
 
 // Is the URL in the address bar one that would actually serve N3ptune?
 function _urlIsApp(){
